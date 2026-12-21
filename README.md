@@ -1,3 +1,4 @@
+<<<<<<< HEAD
 # Twiggy Genie
 
 Twiggy Genie is a natural-language food-ordering project for India AI Open Round 2.
@@ -39,3 +40,7 @@ be added alongside the Supabase schema and seeding implementation.
 
 Copy `.env.example` to `.env` and fill in credentials when integrating Supabase
 and Gemini. Do not commit `.env` or service-role credentials.
+=======
+# India_AI_open_project
+Twiggy Genie: AI-powered food ordering over remote MCP (Streamable HTTP) with a Commerce API, streaming web agent, and code-level safety guardrails. Built for India AI Open Round 2.
+>>>>>>> 9c5edd1793624e5ec556c3374ee5210549546604
