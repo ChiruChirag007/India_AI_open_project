@@ -1,0 +1,20 @@
+{
+  "currency": "USD",
+  "models": {
+    "openai/gpt-oss-120b": {
+      "input_per_million": 0.33,
+      "cached_input_per_million": 0.17,
+      "output_per_million": 0.71
+    },
+    "gemini-3.5-flash-lite": {
+      "input_per_million": null,
+      "cached_input_per_million": null,
+      "output_per_million": null
+    },
+    "gemini-helium": {
+      "input_per_million": null,
+      "cached_input_per_million": null,
+      "output_per_million": null
+    }
+  }
+}

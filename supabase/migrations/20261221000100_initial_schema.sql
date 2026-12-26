@@ -34,7 +34,7 @@ create table public.dishes (
   name text not null,
   veg_type text not null check (veg_type in ('veg', 'egg', 'nonveg')),
   jain_friendly boolean not null,
-  spice_level integer not null check (spice_level between 1 and 5),
+  spice_level integer not null check (spice_level between 0 and 5),
   allergens text[], -- NULL means unknown, empty means no allergens listed in source.
   price_paise integer not null check (price_paise >= 0),
   prep_minutes integer not null check (prep_minutes >= 0),

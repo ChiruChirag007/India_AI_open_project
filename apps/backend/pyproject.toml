@@ -4,14 +4,17 @@ version = "0.1.0"
 description = "FastAPI backend for Twiggy Genie"
 requires-python = ">=3.12"
 dependencies = [
+    "psycopg[binary]>=3.2",
     "fastapi>=0.115",
     "langchain-google-genai>=2.0",
+    "google-genai>=1.0",
     "langgraph>=0.2",
     "mcp>=1.9,<2",
     "pydantic>=2.8",
     "pydantic-settings>=2.6",
     "supabase>=2.10",
     "uvicorn[standard]>=0.30",
+    "langchain-groq>=1.2.1",
 ]
 
 [tool.uv]

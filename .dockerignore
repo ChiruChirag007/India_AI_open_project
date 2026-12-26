@@ -1,0 +1,15 @@
+.git
+.env
+.env.*
+**/*.tsbuildinfo
+**/.git
+**/.env
+**/.env.*
+**/.venv
+**/node_modules
+**/.next*
+**/__pycache__
+**/.pytest_cache
+**/*.pyc
+evals/results
+1797832421911-twiggy_genie_v1
