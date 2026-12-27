@@ -4,6 +4,39 @@ import re
 from datetime import timedelta, timezone
 
 
+def frequent_dish_add_index(text: str) -> int | None:
+    """Return the zero-based list index for an explicit ordinal add request."""
+    ordinal = (
+        r"\d+(?:st|nd|rd|th)?|first|second|third|fourth|fifth|"
+        r"pehla|pahla|pehli|pehle|dusra|doosra|dusri|doosri|dusre|"
+        r"teesra|tisra|teesri|teesre"
+    )
+    suffix = r"(?:\s+(?:wala|wali|wale|one|item|dish))?(?:\s+ko)?"
+    add_action = (
+        r"(?:add\s+to\s+(?:my\s+)?cart(?:\s+(?:kar\s+do|kardo|karo))?|"
+        r"cart\s+mein\s+add\s+(?:kar\s+do|kardo|karo)|"
+        r"add\s+(?:kar\s+do|kardo|karo)\s+to\s+(?:my\s+)?cart)"
+    )
+    phrase = " ".join(text.casefold().strip().rstrip(".!?।").split())
+    patterns = (
+        rf"(?:please\s+)?(?P<ordinal>{ordinal}){suffix}\s+{add_action}",
+        rf"(?:please\s+)?add\s+(?:the\s+)?(?P<ordinal>{ordinal}){suffix}\s+to\s+(?:my|the)\s+cart",
+    )
+    words = {
+        "first": 1, "second": 2, "third": 3, "fourth": 4, "fifth": 5,
+        "pehla": 1, "pahla": 1, "pehli": 1, "pehle": 1,
+        "dusra": 2, "doosra": 2, "dusri": 2, "doosri": 2, "dusre": 2,
+        "teesra": 3, "tisra": 3, "teesri": 3, "teesre": 3,
+    }
+    for pattern in patterns:
+        match = re.fullmatch(pattern, phrase)
+        if match:
+            value = match.group("ordinal")
+            number = re.match(r"\d+", value)
+            return (int(number.group()) if number else words[value]) - 1
+    return None
+
+
 def order_insight_request(text: str) -> str | None:
     phrase = " ".join(text.casefold().strip().rstrip(".!?।").split())
     prefix = r"(?:(?:can|could|would) you (?:please )?|please )?"

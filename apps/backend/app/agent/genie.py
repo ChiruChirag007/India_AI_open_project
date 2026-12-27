@@ -20,7 +20,9 @@ from langgraph.prebuilt import create_react_agent
 from app.agent.prompts import GENIE_SYSTEM_PROMPT
 from app.agent import interpretation
 from app.agent.explanations import explain_dishes
-from app.agent.order_insights import order_insight_request, history_reply, frequent_reply
+from app.agent.order_insights import (
+    frequent_dish_add_index, order_insight_request, history_reply, frequent_reply,
+)
 from app.agent.smart_reorder import reorder_request, reorder_reply
 from app.commerce import service
 from app.commerce.catalog import (
@@ -53,6 +55,8 @@ class ChatSession:
     eta_confirmation_required: bool = False
     eta_accepted: bool = False
     last_search: dict | None = None
+    last_frequent_dishes: list[dict] = field(default_factory=list)
+    last_frequent_dishes_after_messages: int | None = None
     hinglish: bool = False
     language_budget: int | None = None
     language_min_spice: int | None = None
@@ -567,15 +571,22 @@ async def order_insight_events(user_id, session, text, intent):
     """Read only the authenticated user's history and save the answer in chat."""
     try:
         if intent == "frequent_orders":
+            session.last_frequent_dishes = []
+            session.last_frequent_dishes_after_messages = None
             dishes = await asyncio.to_thread(service.frequent_dishes, user_id)
+            session.last_frequent_dishes = dishes
             reply = frequent_reply(dishes, session.hinglish)
         else:
+            session.last_frequent_dishes = []
+            session.last_frequent_dishes_after_messages = None
             limit = 5 if re.search(r"\b(?:orders|history)\b", text, re.I) else 1
             history = await asyncio.to_thread(service.recent_order_details, user_id, limit=limit)
             reply = history_reply(history["orders"], session.hinglish)
             if history["orders"]:
                 yield {"type": "order_history", "data": history}
         session.messages.extend([HumanMessage(content=text), AIMessage(content=reply)])
+        if intent == "frequent_orders":
+            session.last_frequent_dishes_after_messages = len(session.messages)
         yield {"type": "delta", "text": reply}
     except CommerceError as exc:
         yield {"type": "error", "message": str(exc)}
@@ -612,6 +623,83 @@ async def _run_genie(user_id: str, session_id: str, message: str, ui_action: boo
             session.hinglish = reply_language == "hinglish"
         if not text:
             yield {"type": "error", "message": "Please enter a message."}
+            return
+
+        frequent_index = frequent_dish_add_index(text)
+        if frequent_index is not None:
+            session.pending_reorder = None
+            dishes = session.last_frequent_dishes
+            if session.last_frequent_dishes_after_messages != len(session.messages):
+                dishes = []
+            if not dishes:
+                reply = ("Pehle apni sabse zyada ordered dishes ki list dobara mangiye."
+                         if session.hinglish else "Please ask for your most ordered dishes again before selecting one.")
+                yield {"type": "delta", "text": reply}
+                yield usage_event(settings.groq_model, 0, [])
+                yield {"type": "done"}
+                return
+            if frequent_index < 0 or frequent_index >= len(dishes):
+                reply = ("Us number ki dish list mein nahi hai. List se ek number chuniye."
+                         if session.hinglish else "That number isn't in the list. Choose a number shown there.")
+                yield {"type": "delta", "text": reply}
+                yield usage_event(settings.groq_model, 0, [])
+                yield {"type": "done"}
+                return
+            dish = dishes[frequent_index]
+            dish_id = dish.get("dish_id")
+            if not dish_id:
+                yield {"type": "error", "message": "I couldn't identify that dish. Ask for your most ordered dishes again."}
+                yield usage_event(settings.groq_model, 0, [])
+                yield {"type": "done"}
+                return
+            if session.eta_confirmation_required and not session.eta_accepted:
+                yield {"type": "error", "message": "Accept the unknown delivery ETA before adding this dish."}
+                yield usage_event(settings.groq_model, 0, [])
+                yield {"type": "done"}
+                return
+            session.pending_preview = None
+            session.pending_reorder = None
+            session.awaiting_preview = False
+            session.awaiting_high_confirmation = False
+            restrictions = {
+                "extra_allergens": tuple(session.extra_allergens),
+                "required_diets": tuple(session.required_diets),
+            }
+            yield {"type": "tool_start", "name": "add_to_cart",
+                   "arguments": {"dish_id": dish_id, "quantity": 1}}
+            try:
+                cart = await asyncio.to_thread(
+                    service.add_item, user_id, dish_id, 1, **restrictions,
+                )
+            except CommerceError as exc:
+                yield {"type": "tool_end", "name": "add_to_cart", "status": "error",
+                       "result": {"error": str(exc)}}
+                yield {"type": "error", "message": str(exc)}
+                yield usage_event(settings.groq_model, 0, [])
+                yield {"type": "done"}
+                return
+            except Exception:
+                logger.exception("Could not add frequent dish for session %s", session_id)
+                yield {"type": "tool_end", "name": "add_to_cart", "status": "error",
+                       "result": {"error": "Could not add this dish."}}
+                yield {"type": "error", "message": "Could not add this dish. Check your cart before retrying."}
+                yield usage_event(settings.groq_model, 0, [])
+                yield {"type": "done"}
+                return
+            session.last_frequent_dishes = []
+            session.last_frequent_dishes_after_messages = None
+            session.awaiting_preview = True
+            reply = (
+                f"{dish['dish_name']} cart mein add ho gaya. Order preview dekhna hai?"
+                if session.hinglish else
+                f"{dish['dish_name']} was added to your cart. Would you like to review the order?"
+            )
+            session.messages.extend([HumanMessage(content=text), AIMessage(content=reply)])
+            yield {"type": "tool_end", "name": "add_to_cart", "status": "success", "result": cart}
+            yield {"type": "cart", "data": cart}
+            yield {"type": "delta", "text": reply}
+            yield usage_event(settings.groq_model, 0, [])
+            yield {"type": "done"}
             return
 
         pending = session.pending_reorder
