@@ -13,7 +13,7 @@ from app.telemetry import current_metrics
 
 class Interpretation(BaseModel):
     language: Literal["english", "hinglish", "hindi", "other"]
-    intent: Literal["simple_search", "other", "clarify", "cancel_checkout", "track_order", "cancel_order", "current_order"]
+    intent: Literal["simple_search", "other", "clarify", "cancel_checkout", "track_order", "cancel_order", "current_order", "order_history", "frequent_orders"]
     diet: Literal["veg", "jain", "eggetarian", "nonveg"] | None = None
     excluded_allergens: list[str] = Field(default_factory=list, max_length=30)
     budget_rupees: int | None = Field(default=None, ge=1, le=1000000)
@@ -59,6 +59,11 @@ lowest price or highest rating can still be simple_search with sort_by set.
 Set reply_language only when the user explicitly requests a response language.
 Use current_order for requests for a summary of the current or latest order,
 including Roman Hindi such as "mera current order batao".
+Use order_history for questions about previous or past orders, including
+"mera pichla order batao". Use frequent_orders for the user's usual or most
+frequently ordered dishes, such as "main sabse zyada kya order karta hoon".
+These are read-only requests about this app. Never classify unrelated questions
+as order history or frequent orders.
 """
 
 

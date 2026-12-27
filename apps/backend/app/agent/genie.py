@@ -19,6 +19,7 @@ from langgraph.prebuilt import create_react_agent
 from app.agent.prompts import GENIE_SYSTEM_PROMPT
 from app.agent import interpretation
 from app.agent.explanations import explain_dishes
+from app.agent.order_insights import order_insight_request, history_reply, frequent_reply
 from app.commerce import service
 from app.commerce.catalog import (
     find_eligible_dishes, get_restaurant_menu, load_city_catalog, search_for_profile, search_terms,
@@ -535,6 +536,24 @@ async def order_lookup_events(user_id, intent, order_id=None, session=None, text
         yield {"type": "error", "message": str(exc)}
 
 
+async def order_insight_events(user_id, session, text, intent):
+    """Read only the authenticated user's history and save the answer in chat."""
+    try:
+        if intent == "frequent_orders":
+            dishes = await asyncio.to_thread(service.frequent_dishes, user_id)
+            reply = frequent_reply(dishes, session.hinglish)
+        else:
+            limit = 5 if re.search(r"\b(?:orders|history)\b", text, re.I) else 1
+            history = await asyncio.to_thread(service.recent_order_details, user_id, limit=limit)
+            reply = history_reply(history["orders"], session.hinglish)
+            if history["orders"]:
+                yield {"type": "order_history", "data": history}
+        session.messages.extend([HumanMessage(content=text), AIMessage(content=reply)])
+        yield {"type": "delta", "text": reply}
+    except CommerceError as exc:
+        yield {"type": "error", "message": str(exc)}
+
+
 async def run_genie(user_id: str, session_id: str, message: str, ui_action: bool = False,
                     reply_language: str | None = None):
     with collect_metrics() as metrics:
@@ -566,6 +585,31 @@ async def _run_genie(user_id: str, session_id: str, message: str, ui_action: boo
             session.hinglish = reply_language == "hinglish"
         if not text:
             yield {"type": "error", "message": "Please enter a message."}
+            return
+
+        insight = order_insight_request(text)
+        if insight:
+            session.pending_preview = None
+            session.awaiting_preview = False
+            session.awaiting_high_confirmation = False
+            async for event in order_insight_events(user_id, session, text, insight):
+                yield event
+            yield usage_event(settings.groq_model, 0, [])
+            yield {"type": "done"}
+            return
+
+        if re.fullmatch(
+            r"(?:(?:can you |could you )?(?:tell me about|show me|describe) |what(?:'s| is) )"
+            r"my order[.!?]*", text, re.I
+        ):
+            # An unspecified order means active orders, or the latest if none are active.
+            session.pending_preview = None
+            session.awaiting_preview = False
+            session.awaiting_high_confirmation = False
+            async for event in current_order_events(user_id, session, text):
+                yield event
+            yield usage_event(settings.groq_model, 0, [])
+            yield {"type": "done"}
             return
 
         if re.fullmatch(
@@ -722,6 +766,17 @@ async def _run_genie(user_id: str, session_id: str, message: str, ui_action: boo
                 return
             if parsed.language != "english" and parsed.english_text and not ui_action:
                 yield {"type": "interpretation", "english_text": parsed.english_text}
+            if parsed.intent in {"order_history", "frequent_orders"}:
+                if reply_language or parsed.reply_language or parsed.language in {"hinglish", "hindi"}:
+                    session.hinglish = (reply_language or parsed.reply_language or "hinglish") == "hinglish"
+                session.pending_preview = None
+                session.awaiting_preview = False
+                session.awaiting_high_confirmation = False
+                async for event in order_insight_events(user_id, session, text, parsed.intent):
+                    yield event
+                yield usage_event(settings.groq_model, 0, [])
+                yield {"type": "done"}
+                return
             if parsed.intent == "current_order":
                 if parsed.reply_language or parsed.language in {"hinglish", "hindi"}:
                     session.hinglish = (reply_language or parsed.reply_language or "hinglish") == "hinglish"

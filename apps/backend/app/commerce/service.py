@@ -332,6 +332,54 @@ def current_order_summary(user_id):
     return {"orders": rows, "active": active}
 
 
+def recent_order_details(user_id, *, limit=5):
+    """Return recent order snapshots belonging to the authenticated user."""
+    if not 1 <= limit <= 20:
+        raise CommerceError("Invalid order history bounds")
+    with connect() as db:
+        rows = db.execute(
+            """select o.id, o.status, o.total_paise, o.created_at, o.restaurant_id,
+                      r.name as restaurant_name
+               from public.orders o join public.restaurants r on r.id = o.restaurant_id
+               where o.user_id = %s order by o.created_at desc, o.id desc limit %s""",
+            (user_id, limit),
+        ).fetchall()
+        if not rows:
+            return {"orders": [], "next_offset": None}
+        items = db.execute(
+            """select i.order_id, i.dish_id, i.dish_name, i.quantity, i.unit_price_paise
+               from public.order_items i join public.orders o on o.id = i.order_id
+               where o.user_id = %s and o.id = any(%s) order by i.order_id, i.dish_id""",
+            (user_id, [row["id"] for row in rows]),
+        ).fetchall()
+    by_order = {}
+    for item in items:
+        by_order.setdefault(str(item["order_id"]), []).append(item)
+    current = now()
+    for row in rows:
+        row["status"] = simulated_status(row["created_at"], current, row["status"] == "CANCELLED")
+        row["items"] = by_order.get(str(row["id"]), [])
+    return {"orders": rows, "next_offset": None}
+
+
+def frequent_dishes(user_id, *, limit=5):
+    """Rank dishes by distinct non-cancelled orders, then quantity and recency."""
+    if not 1 <= limit <= 20:
+        raise CommerceError("Invalid frequent dish limit")
+    with connect() as db:
+        return db.execute(
+            """select i.dish_id, i.dish_name, o.restaurant_id, r.name as restaurant_name,
+                      count(distinct o.id) as order_count, sum(i.quantity) as quantity,
+                      max(o.created_at) as last_ordered_at
+               from public.orders o join public.order_items i on i.order_id = o.id
+               join public.restaurants r on r.id = o.restaurant_id
+               where o.user_id = %s and o.status <> 'CANCELLED'
+               group by i.dish_id, i.dish_name, o.restaurant_id, r.name
+               order by order_count desc, quantity desc, last_ordered_at desc, i.dish_id
+               limit %s""", (user_id, limit),
+        ).fetchall()
+
+
 def cancel_order(user_id, order_id):
     with connect() as db:
         row = db.execute(
