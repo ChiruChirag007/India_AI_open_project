@@ -123,6 +123,29 @@ Diet and allergen restrictions are checked in backend commerce logic. Cart
 changes invalidate old previews; orders require explicit confirmation, and
 totals above ₹2,000 require renewed confirmation.
 
+### Group orders and contextual suggestions
+
+Signed-in users with a completed profile can create or join a shared group
+order from the **Group** panel. Invite links expire after two hours. Each group
+is limited to one restaurant; members can add dishes from Genie result cards,
+and each addition is checked against that member's current diet and allergens.
+Only the host can preview and confirm checkout, using the host's saved address.
+Apply `supabase/migrations/20261227000200_group_orders.sql` before deploying
+these routes. Group tables are not exposed to browser roles.
+
+The authenticated group API provides `POST /api/group-orders`,
+`POST /api/group-orders/join`, `GET /api/group-orders/{id}`,
+`POST /api/group-orders/{id}/items`, and
+`PATCH /api/group-orders/{id}/items/{dish_id}`. Host-only preview and checkout
+use `POST /api/group-orders/{id}/preview` and
+`POST /api/group-orders/{id}/place`. Contextual suggestions are available at
+`GET /api/recommendations/contextual`.
+
+The chat's **Suggest something for right now** action ranks eligible dishes by
+India-local meal period and, when available, current city-level weather from
+Open-Meteo. It uses the profile city (not the delivery address), reports when
+weather is unavailable, and links to Open-Meteo for attribution.
+
 ### Remote MCP
 
 The Streamable HTTP MCP endpoint is `/mcp` and requires a per-user bearer

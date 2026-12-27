@@ -5,16 +5,19 @@ import { Icon, PlateArtwork } from "./Artwork";
 import VoiceInput from "./VoiceInput";
 import OrderTracker from "./OrderTracker";
 import OrderHistory from "./OrderHistory";
+import GroupOrderPanel from "./GroupOrderPanel";
 import {
-  apiJson, streamChat, rupees, type Cart, type ChatEvent, type UserProfile, type Preview, type Order, type DishOption, type SearchPage,
+  apiJson, streamChat, rupees, type Cart, type ChatEvent, type UserProfile, type Preview, type Order,
+  type DishOption, type SearchPage, type GroupOrder, type ContextualSuggestions,
 } from "../lib/api";
 
 type Message = { id: string; role: "user" | "genie"; text: string; translation?: string; options?: DishOption[];
-  search?: SearchPage; presentation?: "browse" | "recommend"; language?: "english" | "hinglish" };
+  search?: SearchPage; presentation?: "browse" | "recommend"; language?: "english" | "hinglish";
+  weatherAttribution?: boolean };
 type Trace = { id: string; name: string; args?: unknown; result?: unknown; status: "running" | "done" | "error" };
 type CardAction = { kind: "browse" | "add" | "replace"; messageId: string; dishId?: string };
 type CardFeedback = { messageId: string; dishId?: string; text: string; conflict?: boolean; success?: boolean };
-type SidebarTab = "cart" | "orders" | "activity";
+type SidebarTab = "cart" | "orders" | "activity" | "group";
 const checkoutPhrase = (text: string) => text.trim().toLowerCase().replace(/[.!?।]+$/u, "").trim().replace(/\s+/g, " ");
 const affirmativePhrases = new Set([
   "yes", "confirm order", "haan", "ha", "haan kar do", "ha kar do", "kar do",
@@ -71,6 +74,8 @@ export default function GenieWorkspace() {
   const [replyLanguage, setReplyLanguage] = useState<"auto" | "english" | "hinglish">("auto");
   const [busy, setBusy] = useState(false);
   const [cart, setCart] = useState<Cart>({ items: [], total_paise: 0 });
+  const [groupOrder, setGroupOrder] = useState<GroupOrder | null>(null);
+  const [contextLoading, setContextLoading] = useState(false);
   const [lastOrder, setLastOrder] = useState<Order | null>(null);
   const [historyVersion, setHistoryVersion] = useState(0);
   const [sidebarTab, setSidebarTab] = useState<SidebarTab>("cart");
@@ -231,8 +236,11 @@ export default function GenieWorkspace() {
     sessionStorage.removeItem("twiggy_account_mode");
     sessionStorage.removeItem("twiggy_last_order");
     sessionStorage.removeItem("twiggy_chat_history");
+    sessionStorage.removeItem("twiggy_group_id");
+    sessionStorage.removeItem("twiggy_group_share_link");
     setToken(""); setAccountMode(false); setProfileReady(false);
     setMessages([]); setTraces([]); setCart({ items: [], total_paise: 0 });
+    setGroupOrder(null);
     setLastOrder(null); setPreview(null); setHighStage(false); sessionId.current = "";
     setNotice("Signed out.");
   }
@@ -375,12 +383,53 @@ export default function GenieWorkspace() {
   }
 
   function addDish(messageId: string, dish: DishOption) {
+    if (groupOrder?.status === "OPEN" && token) {
+      setBusy(true);
+      setCardFeedback(null);
+      apiJson<GroupOrder>(`/api/group-orders/${encodeURIComponent(groupOrder.id)}/items`, token, {
+        method: "POST",
+        body: JSON.stringify({ dish_id: dish.id, quantity: 1 }),
+      }).then(updated => {
+        setGroupOrder(updated);
+        setSidebarTab("group");
+        setCardFeedback({ messageId, dishId: dish.id, text: "Added to the group order.", success: true });
+      }).catch(error => {
+        setCardFeedback({ messageId, dishId: dish.id,
+          text: error instanceof Error ? error.message : "Could not add this dish to the group." });
+      }).finally(() => setBusy(false));
+      return;
+    }
     if (cart.restaurant_id && cart.restaurant_id !== dish.restaurant_id) {
       setCardFeedback({ messageId, dishId: dish.id, conflict: true,
         text: "This dish is from a different restaurant. Your current cart is unchanged." });
       return;
     }
     void sendMessage(`Add dish ${dish.id} to my cart`, { kind: "add", messageId, dishId: dish.id });
+  }
+
+  async function showContextualSuggestions() {
+    if (!token || !profileReady) {
+      openAccount("signup");
+      return;
+    }
+    setContextLoading(true);
+    setNotice("");
+    try {
+      const result = await apiJson<ContextualSuggestions>("/api/recommendations/contextual", token);
+      const weatherText = result.weather
+        ? ` Current weather: ${result.weather.condition}, ${result.weather.temperature_c}°C.`
+        : ` ${result.weather_notice || "Weather is unavailable; suggestions use local time and your profile."}`;
+      const attribution = result.attribution ? ` ${result.attribution}.` : "";
+      const text = result.dishes.length
+        ? `Ideas for ${result.meal_period} in ${result.city} at ${result.local_time}.${weatherText}${attribution}`
+        : `No dishes match your saved preferences and budget for ${result.city}.${weatherText}${attribution}`;
+      setMessages(previous => [...previous, {
+        id: crypto.randomUUID(), role: "genie", text, options: result.dishes,
+        presentation: "recommend", language: "english", weatherAttribution: !!result.attribution,
+      }]);
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : "Could not load suggestions right now.");
+    } finally { setContextLoading(false); }
   }
 
   function openProfile() {
@@ -455,6 +504,8 @@ export default function GenieWorkspace() {
                   <div className={`bubble ${m.role === "user" ? "user-bubble" : "genie-bubble"}`}>
                     {m.text ? (m.role === "genie" ? <FormattedMessage text={m.text}/> : m.text) : <span className="thinking">Working on it…</span>}
                   </div>
+                  {m.weatherAttribution && <a className="weather-attribution" href="https://open-meteo.com/"
+                    target="_blank" rel="noreferrer">Weather data by Open-Meteo</a>}
                   {m.translation && <details className="dish-details"><summary>English interpretation</summary>
                     <p>{m.translation}</p></details>}
                   {m.options && <div className="dish-options">{m.options.map((d, index) => <article className="dish-option" key={d.id}>
@@ -488,7 +539,9 @@ export default function GenieWorkspace() {
                       </div>}
                     </div>
                     <div className="dish-option-action"><strong>{rupees(d.price_paise)}</strong>
-                      <button disabled={busy} onClick={() => addDish(m.id, d)}>Add to cart</button></div>
+                      <button disabled={busy} onClick={() => addDish(m.id, d)}>
+                        {groupOrder?.status === "OPEN" ? "Add to group" : "Add to cart"}
+                      </button></div>
                   </article>)}
                     {cardFeedback?.messageId === m.id && !cardFeedback.dishId && <div className="card-feedback" role="status">{cardFeedback.text}</div>}
                     {m.search && m.id === latestSearchId && <div className="search-controls">
@@ -514,6 +567,10 @@ export default function GenieWorkspace() {
                   {s}<Icon name="arrow" size={14}/>
                 </button>)}
               </div>}
+              <button className="contextual-suggestions" disabled={busy || contextLoading}
+                onClick={showContextualSuggestions}>
+                {contextLoading ? "Checking today's context…" : "Suggest something for right now"}
+              </button>
               <form className="composer" onSubmit={e => {
                 e.preventDefault();
                 void sendMessage(draft);
@@ -543,7 +600,7 @@ export default function GenieWorkspace() {
 
           <aside className="side-column workspace-sidebar panel" aria-label="Workspace tools">
             <nav className="sidebar-tabs" aria-label="Workspace panels">
-              {([["cart", "Cart"], ["orders", "Orders"], ["activity", "Activity"]] as const).map(([key, label]) =>
+              {([["cart", "Cart"], ["orders", "Orders"], ["activity", "Activity"], ["group", "Group"]] as const).map(([key, label]) =>
                 <button key={key} type="button" aria-pressed={sidebarTab === key}
                   onClick={() => setSidebarTab(key)}>{label}</button>)}
             </nav>
@@ -626,6 +683,10 @@ export default function GenieWorkspace() {
                 </details>)}
               </div>}
             </section>
+            </div>
+            <div hidden={sidebarTab !== "group"}>
+              <GroupOrderPanel token={token} profileReady={profileReady} group={groupOrder}
+                onGroupChange={setGroupOrder} onRequireAccount={() => openAccount("signup")}/>
             </div>
             </div>
           </aside>

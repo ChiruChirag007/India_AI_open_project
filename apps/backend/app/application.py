@@ -7,6 +7,8 @@ from app.mcp.server import build_server
 from app.mcp.integration import mount_mcp
 from app.api.chat import chat_router
 from app.api.account import router as account_router
+from app.api.group_orders import router as group_orders_router
+from app.api.recommendations import router as recommendations_router
 from app.identity import MCPIdentityMiddleware, mcp_current_user
 
 def create_app(current_user: Callable) -> FastAPI:
@@ -18,6 +20,8 @@ def create_app(current_user: Callable) -> FastAPI:
     app.include_router(catalog_router)
     app.include_router(eval_router)
     app.include_router(account_router)
+    app.include_router(group_orders_router)
+    app.include_router(recommendations_router)
     app.include_router(commerce_router(current_user))
     app.include_router(chat_router(current_user))
 

@@ -22,6 +22,31 @@ export type SearchPage = { total: number; offset: number; next_offset: number | 
 export type Order = { id: string; status: string; total_paise: number };
 export type OrderSummary = Order & { restaurant_name: string; created_at: string; restaurant_id: string };
 export type OrderHistoryPage = { orders: OrderSummary[]; next_offset: number | null };
+export type GroupOrder = {
+  id: string;
+  host: string;
+  is_host: boolean;
+  restaurant: { id: string; name: string } | null;
+  status: "OPEN" | "PLACED" | "CANCELLED" | "EXPIRED";
+  version: number;
+  expires_at: string;
+  members: { display_name: string; is_host: boolean }[];
+  items: {
+    dish_id: string; name: string; quantity: number; unit_price_paise: number;
+    subtotal_paise: number; contributor: string; can_edit: boolean;
+  }[];
+  total_paise: number;
+  placed_order_id: string | null;
+};
+export type ContextualSuggestions = {
+  city: string;
+  local_time: string;
+  meal_period: string;
+  weather: { temperature_c: number; precipitation_mm: number; condition: string } | null;
+  weather_notice: string | null;
+  attribution: string | null;
+  dishes: DishOption[];
+};
 export type ChatEvent =
   | { type: "session"; session_id: string }
   | { type: "delta"; text: string }
