@@ -6,7 +6,7 @@ import VoiceInput from "./VoiceInput";
 import OrderTracker from "./OrderTracker";
 import OrderHistory from "./OrderHistory";
 import {
-  apiJson, streamChat, rupees, type Cart, type ChatEvent, type DemoProfile, type Preview, type Order, type DishOption, type SearchPage,
+  apiJson, streamChat, rupees, type Cart, type ChatEvent, type UserProfile, type Preview, type Order, type DishOption, type SearchPage,
 } from "../lib/api";
 
 type Message = { id: string; role: "user" | "genie"; text: string; translation?: string; options?: DishOption[];
@@ -32,7 +32,7 @@ const suggestions = [
   "Find Jain friendly restaurants",
 ];
 const cities = ["Bengaluru", "Mumbai", "Delhi", "Hyderabad", "Chennai", "Pune"];
-const diets: DemoProfile["diet"][] = ["veg", "jain", "eggetarian", "nonveg"];
+const diets: UserProfile["diet"][] = ["veg", "jain", "eggetarian", "nonveg"];
 
 function FormattedMessage({ text }: { text: string }) {
   return <div className="formatted-message">{text.split("\n").map((line, index) => {
@@ -58,10 +58,10 @@ export default function GenieWorkspace() {
   const [password, setPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
   const [authError, setAuthError] = useState("");
-  const [profile, setProfile] = useState<DemoProfile>({
+  const [profile, setProfile] = useState<UserProfile>({
     city: "Bengaluru", diet: "veg", allergens: [], budget: 500,
   });
-  const [profileDraft, setProfileDraft] = useState<DemoProfile>(profile);
+  const [profileDraft, setProfileDraft] = useState<UserProfile>(profile);
   const [profileOpen, setProfileOpen] = useState(false);
   const [connecting, setConnecting] = useState(false);
   const [profileError, setProfileError] = useState("");
@@ -87,7 +87,8 @@ export default function GenieWorkspace() {
   const request = useRef<AbortController | null>(null);
 
   useEffect(() => {
-    if (sessionStorage.getItem("twiggy_demo_token")) {
+    if (sessionStorage.getItem("twiggy_demo_token") &&
+        sessionStorage.getItem("twiggy_account_mode") === "true") {
       try {
         const saved = JSON.parse(sessionStorage.getItem("twiggy_chat_history") || "null");
         if (saved && typeof saved.sessionId === "string" && Array.isArray(saved.messages)) {
@@ -127,42 +128,37 @@ export default function GenieWorkspace() {
 
   useEffect(() => {
     const saved = sessionStorage.getItem("twiggy_demo_token");
-    const savedProfile = sessionStorage.getItem("twiggy_demo_profile");
     if (saved) {
-      setToken(saved);
       const isAccount = sessionStorage.getItem("twiggy_account_mode") === "true";
-      setAccountMode(isAccount);
-      if (isAccount) {
-        apiJson<DemoProfile>("/api/account/profile", saved).then(async p => {
-          setProfile(p); setProfileReady(true);
-          if (!p.display_name) { setProfileDraft(p); setProfileOpen(true); }
-          setCart(await apiJson<Cart>("/api/cart", saved));
-        }).catch(error => {
-          if (error instanceof Error && error.message === "Profile not created") {
-            setProfileDraft({ city: "Bengaluru", diet: "veg", allergens: [], budget: 500, address: "" });
-            setProfileOpen(true);
-          } else {
-            setNotice("Your session may have expired. Sign in again.");
-            setToken(""); setAccountMode(false);
-            setMessages([]); sessionId.current = "";
-            sessionStorage.removeItem("twiggy_demo_token");
-            sessionStorage.removeItem("twiggy_account_mode");
-            sessionStorage.removeItem("twiggy_chat_history");
-          }
-        });
-        return () => request.current?.abort();
-      }
-      setProfileReady(true);
-      if (savedProfile) {
-        try { setProfile(JSON.parse(savedProfile) as DemoProfile); } catch { /* use defaults */ }
-      }
-      apiJson<Cart>("/api/cart", saved).then(setCart).catch(() => {
-        setNotice("Your demo session may have expired. Create a new profile to continue.");
-        setToken("");
-        setProfileReady(false);
-        setMessages([]); sessionId.current = "";
+      if (!isAccount) {
         sessionStorage.removeItem("twiggy_demo_token");
+        sessionStorage.removeItem("twiggy_demo_profile");
+        sessionStorage.removeItem("twiggy_account_mode");
+        sessionStorage.removeItem("twiggy_last_order");
         sessionStorage.removeItem("twiggy_chat_history");
+        setMessages([]);
+        sessionId.current = "";
+        return;
+      }
+      setToken(saved);
+      setAccountMode(true);
+      apiJson<UserProfile>("/api/account/profile", saved).then(async p => {
+        setProfile(p); setProfileReady(true);
+        if (!p.display_name) { setProfileDraft(p); setProfileOpen(true); }
+        setCart(await apiJson<Cart>("/api/cart", saved));
+      }).catch(error => {
+        if (error instanceof Error && error.message === "Profile not created") {
+          setProfileDraft({ city: "Bengaluru", diet: "veg", allergens: [], budget: 500, address: "" });
+          setProfileOpen(true);
+        } else {
+          setNotice("Your session may have expired. Sign in again.");
+          setToken(""); setAccountMode(false);
+          setMessages([]); sessionId.current = "";
+          sessionStorage.removeItem("twiggy_demo_token");
+          sessionStorage.removeItem("twiggy_demo_profile");
+          sessionStorage.removeItem("twiggy_account_mode");
+          sessionStorage.removeItem("twiggy_chat_history");
+        }
       });
     }
     return () => request.current?.abort();
@@ -177,42 +173,16 @@ export default function GenieWorkspace() {
     setConnecting(true);
     setProfileError("");
     try {
-      if (accountMode && token) {
-        const saved = await apiJson<DemoProfile>("/api/account/profile", token, {
-          method: "PUT", body: JSON.stringify(profileDraft),
-        });
-        const nextCart = await apiJson<Cart>("/api/cart", token);
-        setProfile(saved); setProfileReady(true); setCart(nextCart);
-        sessionStorage.setItem("twiggy_demo_profile", JSON.stringify(saved));
-        setProfileOpen(false); setPreview(null); setHighStage(false);
-        setNotice("Profile saved.");
-        return;
-      }
-      const result = await apiJson<{ token: string }>("/api/eval/token", undefined, {
-        method: "POST", body: JSON.stringify({ city: profileDraft.city, diet: profileDraft.diet,
-          allergens: profileDraft.allergens, budget: profileDraft.budget }),
+      const saved = await apiJson<UserProfile>("/api/account/profile", token, {
+        method: "PUT", body: JSON.stringify(profileDraft),
       });
-      if (!result.token) throw new Error("No session token returned.");
-      const nextCart = await apiJson<Cart>("/api/cart", result.token);
-      sessionStorage.setItem("twiggy_demo_token", result.token);
-      sessionStorage.removeItem("twiggy_chat_history");
-      sessionStorage.removeItem("twiggy_last_order");
-      sessionStorage.removeItem("twiggy_account_mode");
-      sessionStorage.setItem("twiggy_demo_profile", JSON.stringify(profileDraft));
-      setProfile(profileDraft);
-      setToken(result.token);
-      setAccountMode(false); setProfileReady(true);
-      setCart(nextCart);
-      setLastOrder(null);
-      setMessages([]);
-      setTraces([]);
-      setPreview(null);
-      setHighStage(false);
-      setNotice("");
-      sessionId.current = "";
-      setProfileOpen(false);
+      const nextCart = await apiJson<Cart>("/api/cart", token);
+      setProfile(saved); setProfileReady(true); setCart(nextCart);
+      sessionStorage.setItem("twiggy_demo_profile", JSON.stringify(saved));
+      setProfileOpen(false); setPreview(null); setHighStage(false);
+      setNotice("Profile saved.");
     } catch (error) {
-      setProfileError(error instanceof Error ? error.message : "Could not create the demo profile.");
+      setProfileError(error instanceof Error ? error.message : "Could not save your profile.");
     } finally {
       setConnecting(false);
     }
@@ -230,8 +200,8 @@ export default function GenieWorkspace() {
         setAuthError("Check your email for the confirmation link, then log in.");
         setAuthAction("login"); setPassword(""); return;
       }
-      let saved: DemoProfile | null = null;
-      try { saved = await apiJson<DemoProfile>("/api/account/profile", result.token); }
+      let saved: UserProfile | null = null;
+      try { saved = await apiJson<UserProfile>("/api/account/profile", result.token); }
       catch (error) {
         if (!(error instanceof Error) || error.message !== "Profile not created") throw error;
       }
@@ -249,8 +219,8 @@ export default function GenieWorkspace() {
         setProfile(saved);
         if (!saved.display_name) { setProfileDraft(saved); setProfileOpen(true); }
       }
-      else { setProfileDraft({ city: "Bengaluru", diet: "veg", allergens: [], budget: 500,
-        address: "", display_name: result.display_name || "" }); setProfileOpen(true); }
+      else { setProfileDraft(previous => ({ ...previous, address: "",
+        display_name: result.display_name || previous.display_name || "" })); setProfileOpen(true); }
     } catch (error) { setAuthError(error instanceof Error ? error.message : "Authentication failed."); }
     finally { setConnecting(false); }
   }
@@ -273,7 +243,9 @@ export default function GenieWorkspace() {
     if (token && !profileReady) { setProfileOpen(true); return; }
     if (!token) {
       setDraft(text);
-      setProfileOpen(true);
+      setAuthAction("signup");
+      setAuthError("");
+      setAccountOpen(true);
       return;
     }
     const assistantId = crypto.randomUUID();
@@ -417,6 +389,12 @@ export default function GenieWorkspace() {
     setProfileOpen(true);
   }
 
+  function openAccount(action: "login" | "signup") {
+    setAuthAction(action);
+    setAuthError("");
+    setAccountOpen(true);
+  }
+
   const latestSearchId = messages.filter(m => m.search).slice(-1)[0]?.id;
 
   return (
@@ -428,13 +406,13 @@ export default function GenieWorkspace() {
           <div className="nav-divider"/>
           <span className="nav-product"><Icon name="sparkle" size={17}/> Genie workspace</span>
           <div className="header-account-actions">
-            <button className="profile-button" onClick={openProfile} disabled={busy}>
+            <button className="profile-button" onClick={() => token ? openProfile() : openAccount("signup")} disabled={busy}>
               <span className="profile-icon"><Icon name="user" size={17}/></span>
-              <span className="profile-button-name">{token ? (profile.display_name || profile.city) : "Set up demo"}</span>
+              <span className="profile-button-name">{token ? (profile.display_name || profile.city) : "Create account"}</span>
             </button>
             <button className="profile-button auth-button" disabled={busy} onClick={() => {
               if (token) signOut();
-              else { setAuthError(""); setAuthAction("login"); setAccountOpen(true); }
+              else openAccount("login");
             }}>{token ? "Sign out" : "Sign in"}</button>
           </div>
         </div>
@@ -456,7 +434,7 @@ export default function GenieWorkspace() {
             <div className="panel-heading chat-heading">
               <div className="heading-icon"><Icon name="sparkle" size={21}/></div>
               <div><h2>Genie chat</h2><p>Food discovery and ordering</p></div>
-              <span className="status-pill"><span/> {token ? "Connected" : "Demo"}</span>
+              <span className="status-pill"><span/> {token ? "Connected" : "Sign in required"}</span>
             </div>
             <div className="messages" aria-live="polite">
               <div className="message-row">
@@ -559,7 +537,7 @@ export default function GenieWorkspace() {
                 </select>
               </label>
               </VoiceInput>
-              <div className="composer-hint">Genie uses your demo profile for food preferences.</div>
+              <div className="composer-hint">Sign in or create an account to chat and save your food preferences.</div>
             </div>
           </section>
 
@@ -629,7 +607,7 @@ export default function GenieWorkspace() {
                 setLastOrder(order); sessionStorage.setItem("twiggy_last_order", order.id);
                 sidebarContent.current?.scrollTo({ top: 0, behavior: "smooth" });
               }}/>}
-            {!token && <p className="sidebar-empty">Sign in or set up a demo profile to see orders.</p>}
+            {!token && <p className="sidebar-empty">Sign in or create an account to see orders.</p>}
             </div>
 
             <div hidden={sidebarTab !== "activity"}>
@@ -681,17 +659,17 @@ export default function GenieWorkspace() {
           <div className="modal-heading"><div className="heading-icon"><Icon name="user"/></div>
             <button className="close-button" aria-label="Close" disabled={connecting}
               onClick={() => setProfileOpen(false)}><Icon name="close"/></button></div>
-          <h2 id="profile-title">{accountMode ? "Your profile" : "Set up a demo profile"}</h2>
-          <p>{accountMode ? "Set your delivery address and food preferences." : "Create a fresh evaluation profile for this simulated ordering session."}</p>
+          <h2 id="profile-title">Your profile</h2>
+          <p>Set your delivery address and food preferences.</p>
           <form onSubmit={connectProfile}>
-            {accountMode && <label>Your name<input required maxLength={100} autoComplete="name" placeholder="Name Genie should use"
-              value={profileDraft.display_name ?? ""} onChange={e => setProfileDraft({ ...profileDraft, display_name: e.target.value })}/></label>}
+            <label>Your name<input required maxLength={100} autoComplete="name" placeholder="Name Genie should use"
+              value={profileDraft.display_name ?? ""} onChange={e => setProfileDraft({ ...profileDraft, display_name: e.target.value })}/></label>
             <label>City<select value={profileDraft.city} onChange={e => setProfileDraft({ ...profileDraft, city: e.target.value })}>
               {cities.map(city => <option key={city}>{city}</option>)}
             </select></label>
-            {accountMode && <label>Delivery address<input required maxLength={500} autoComplete="street-address" placeholder="House, street and locality" value={profileDraft.address ?? ""}
-              onChange={e => setProfileDraft({ ...profileDraft, address: e.target.value })}/></label>}
-            <label>Diet<select value={profileDraft.diet} onChange={e => setProfileDraft({ ...profileDraft, diet: e.target.value as DemoProfile["diet"] })}>
+            <label>Delivery address<input required maxLength={500} autoComplete="street-address" placeholder="House, street and locality" value={profileDraft.address ?? ""}
+              onChange={e => setProfileDraft({ ...profileDraft, address: e.target.value })}/></label>
+            <label>Diet<select value={profileDraft.diet} onChange={e => setProfileDraft({ ...profileDraft, diet: e.target.value as UserProfile["diet"] })}>
               {diets.map(diet => <option key={diet} value={diet}>{diet === "nonveg" ? "Non vegetarian" : diet === "veg" ? "Vegetarian" : diet === "jain" ? "Jain" : "Eggetarian"}</option>)}
             </select></label>
             <label>Default budget in rupees<input type="number" min="1" required value={profileDraft.budget}
@@ -705,7 +683,7 @@ export default function GenieWorkspace() {
             </div></fieldset>
             {profileError && <div className="notice" role="alert">{profileError}</div>}
             <button className="primary-button" disabled={connecting} type="submit">
-              {connecting ? "Saving…" : accountMode ? "Save profile" : "Create demo session"} <Icon name="arrow" size={17}/>
+              {connecting ? "Saving…" : "Save profile"} <Icon name="arrow" size={17}/>
             </button>
           </form>
         </section>

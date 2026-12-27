@@ -38,7 +38,7 @@ export type ChatEvent =
   | { type: "error"; message: string; code?: string }
   | { type: "done" };
 
-export type DemoProfile = {
+export type UserProfile = {
   display_name?: string | null;
   city: string;
   address?: string;
