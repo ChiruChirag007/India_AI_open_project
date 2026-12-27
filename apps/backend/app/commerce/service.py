@@ -370,14 +370,110 @@ def frequent_dishes(user_id, *, limit=5):
         return db.execute(
             """select i.dish_id, i.dish_name, o.restaurant_id, r.name as restaurant_name,
                       count(distinct o.id) as order_count, sum(i.quantity) as quantity,
-                      max(o.created_at) as last_ordered_at
+                      max(o.created_at) as last_ordered_at,
+                      (select o2.id::text from public.orders o2
+                       join public.order_items i2 on i2.order_id = o2.id
+                       where o2.user_id = %s and o2.status <> 'CANCELLED'
+                         and i2.dish_id = i.dish_id
+                       order by o2.created_at desc, o2.id desc limit 1) as last_order_id
                from public.orders o join public.order_items i on i.order_id = o.id
                join public.restaurants r on r.id = o.restaurant_id
                where o.user_id = %s and o.status <> 'CANCELLED'
                group by i.dish_id, i.dish_name, o.restaurant_id, r.name
                order by order_count desc, quantity desc, last_ordered_at desc, i.dish_id
-               limit %s""", (user_id, limit),
+               limit %s""", (user_id, user_id, limit),
         ).fetchall()
+
+
+def reorder_selection(user_id, mode):
+    """Select an owned, non-cancelled historical order or one usual dish."""
+    if mode == "usual":
+        dishes = frequent_dishes(user_id, limit=1)
+        return [{"dish_id": dishes[0]["dish_id"], "quantity": 1,
+                 "source_order_id": dishes[0]["last_order_id"]}] if dishes else []
+    if mode != "last":
+        raise CommerceError("Unknown reorder option")
+    with connect() as db:
+        return db.execute(
+            """select o.id::text as source_order_id, i.dish_id, sum(i.quantity)::int as quantity
+               from public.order_items i join public.orders o on o.id = i.order_id
+               where o.user_id = %s and o.id = (
+                   select id from public.orders where user_id = %s and status <> 'CANCELLED'
+                   order by created_at desc, id desc limit 1
+               ) group by i.dish_id order by i.dish_id""", (user_id, user_id),
+        ).fetchall()
+
+
+def _validate_reorder_source(db, user_id, selections):
+    source_ids = {selection.get("source_order_id") for selection in selections
+                  if selection.get("source_order_id") is not None}
+    if len(source_ids) > 1:
+        raise CommerceError("Smart Reorder selection contains multiple source orders")
+    if not source_ids:
+        return None
+    source_id = source_ids.pop()
+    row = db.execute(
+        """select id from public.orders
+           where id = %s and user_id = %s and status <> 'CANCELLED'
+           for share""", (source_id, user_id),
+    ).fetchone()
+    if not row:
+        raise CommerceError("The order used for Smart Reorder is no longer available.")
+    return str(source_id)
+
+
+def _reorder_plan(db, user_id, selections, extra_allergens=(), required_diets=()):
+    """Validate against current catalog, profile and locked cart. No item writes."""
+    if not selections or len({s["dish_id"] for s in selections}) != len(selections):
+        raise CommerceError("Invalid reorder selection")
+    source_order_id = _validate_reorder_source(db, user_id, selections)
+    profile, cart_id, cart = load_cart(db, user_id)
+    menu = load_menu(db, [*cart.items, *(s["dish_id"] for s in selections)])
+    before = cart_response(cart, menu)
+    lines = []
+    for selection in selections:
+        dish_id, quantity = selection["dish_id"], selection["quantity"]
+        if dish_id not in menu or not isinstance(quantity, int) or quantity < 1:
+            raise CommerceError("A previous dish is no longer available")
+        dish = menu[dish_id]
+        check_extra_constraints(profile, dish, extra_allergens, required_diets)
+        restaurant = load_restaurant(db, dish.restaurant_id)
+        add_to_cart(cart, profile, restaurant, dish, quantity)
+        lines.append({"dish_id": dish_id, "name": dish.name, "quantity": quantity,
+                      "unit_price_paise": dish.price_paise})
+    budget = db.execute("select default_budget_paise from public.profiles where user_id = %s",
+                        (user_id,)).fetchone()["default_budget_paise"]
+    after = cart_response(cart, menu)
+    plan = {"items": lines, "restaurant_name": restaurant.name,
+            "source_order_id": source_order_id, "cart_before": before,
+            "cart_after": after, "budget_paise": budget}
+    return plan, cart_id, cart
+
+
+def prepare_reorder(user_id, selections, *, extra_allergens=(), required_diets=()):
+    with connect() as db:
+        plan, _, _ = _reorder_plan(db, user_id, selections, extra_allergens, required_diets)
+        return plan
+
+
+def commit_reorder(user_id, expected_plan, *, extra_allergens=(), required_diets=()):
+    """Atomically add only the exact, freshly revalidated plan the user reviewed."""
+    selections = [{"dish_id": line["dish_id"], "quantity": line["quantity"],
+                   "source_order_id": expected_plan.get("source_order_id")}
+                  for line in expected_plan["items"]]
+    with connect() as db:
+        plan, cart_id, cart = _reorder_plan(db, user_id, selections, extra_allergens, required_diets)
+        if plan != expected_plan:
+            raise CommerceError("Prices or cart changed. Request Smart Reorder again to review.")
+        for selection in selections:
+            dish_id = selection["dish_id"]
+            db.execute(
+                """insert into public.cart_items (cart_id, dish_id, quantity) values (%s, %s, %s)
+                   on conflict (cart_id, dish_id) do update set quantity = excluded.quantity""",
+                (cart_id, dish_id, cart.items[dish_id]),
+            )
+        save_cart(db, cart_id, cart)
+        return plan["cart_after"]
 
 
 def cancel_order(user_id, order_id):

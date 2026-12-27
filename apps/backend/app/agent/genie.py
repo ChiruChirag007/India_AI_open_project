@@ -6,6 +6,7 @@ import ast
 import logging
 import re
 import unicodedata
+from time import monotonic
 from difflib import SequenceMatcher
 from dataclasses import asdict, dataclass, field
 from threading import RLock
@@ -20,6 +21,7 @@ from app.agent.prompts import GENIE_SYSTEM_PROMPT
 from app.agent import interpretation
 from app.agent.explanations import explain_dishes
 from app.agent.order_insights import order_insight_request, history_reply, frequent_reply
+from app.agent.smart_reorder import reorder_request, reorder_reply
 from app.commerce import service
 from app.commerce.catalog import (
     find_eligible_dishes, get_restaurant_menu, load_city_catalog, search_for_profile, search_terms,
@@ -43,6 +45,7 @@ _groq_limiter = InMemoryRateLimiter(
 class ChatSession:
     messages: list = field(default_factory=list)
     pending_preview: dict | None = None
+    pending_reorder: dict | None = None
     awaiting_high_confirmation: bool = False
     awaiting_preview: bool = False
     extra_allergens: set[str] = field(default_factory=set)
@@ -585,6 +588,70 @@ async def _run_genie(user_id: str, session_id: str, message: str, ui_action: boo
             session.hinglish = reply_language == "hinglish"
         if not text:
             yield {"type": "error", "message": "Please enter a message."}
+            return
+
+        pending = session.pending_reorder
+        session.pending_reorder = None  # Any intervening message invalidates the offer.
+        reorder_yes = checkout_phrase(text) in {
+            "yes", "haan", "ha", "हाँ", "हां", "add to cart", "haan add kar do", "हाँ कर दो",
+        }
+        if pending and reorder_yes:
+            session.pending_preview = None
+            session.awaiting_high_confirmation = False
+            if monotonic() >= pending["expires_at"]:
+                yield {"type": "error", "message": "Smart Reorder expired. Request it again to review."}
+                return
+            if session.eta_confirmation_required and not session.eta_accepted:
+                yield {"type": "error", "message": "Accept the unknown delivery ETA before adding."}
+                return
+            try:
+                cart = await asyncio.to_thread(service.commit_reorder, user_id, pending["plan"],
+                    extra_allergens=tuple(session.extra_allergens), required_diets=tuple(session.required_diets))
+            except CommerceError as exc:
+                yield {"type": "error", "message": str(exc)}
+                return
+            session.awaiting_preview = True
+            reply = ("Cart mein add ho gaya. Order preview dekhna hai?"
+                     if session.hinglish else "Added to your cart. Would you like to review the order?")
+            session.messages.extend([HumanMessage(content=text), AIMessage(content=reply)])
+            yield {"type": "cart", "data": cart}
+            yield {"type": "delta", "text": reply}
+            yield usage_event(settings.groq_model, 0, [])
+            yield {"type": "done"}
+            return
+        if pending and declines_checkout(text):
+            reply = "Smart Reorder cancelled. Your cart is unchanged."
+            session.messages.extend([HumanMessage(content=text), AIMessage(content=reply)])
+            yield {"type": "delta", "text": reply}
+            yield usage_event(settings.groq_model, 0, [])
+            yield {"type": "done"}
+            return
+
+        reorder_mode = reorder_request(text)
+        if reorder_mode:
+            session.pending_preview = None
+            session.awaiting_preview = False
+            session.awaiting_high_confirmation = False
+            if reply_language:
+                session.hinglish = reply_language == "hinglish"
+            elif re.search(r"\b(?:mera|mere|pichla|pichhle|dobara|phir se)\b", text, re.I):
+                session.hinglish = True
+            try:
+                selection = await asyncio.to_thread(service.reorder_selection, user_id, reorder_mode)
+                if selection:
+                    plan = await asyncio.to_thread(service.prepare_reorder, user_id, selection,
+                        extra_allergens=tuple(session.extra_allergens), required_diets=tuple(session.required_diets))
+                    session.pending_reorder = {"plan": plan, "expires_at": monotonic() + 300}
+                    reply = reorder_reply(plan, session.hinglish)
+                else:
+                    reply = ("Reorder ke liye koi non-cancelled order nahi mila."
+                             if session.hinglish else "No previous non-cancelled orders are available to reorder.")
+            except CommerceError as exc:
+                reply = f"Cannot reorder this selection right now. {exc}"
+            session.messages.extend([HumanMessage(content=text), AIMessage(content=reply)])
+            yield {"type": "delta", "text": reply}
+            yield usage_event(settings.groq_model, 0, [])
+            yield {"type": "done"}
             return
 
         insight = order_insight_request(text)
