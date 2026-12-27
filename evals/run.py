@@ -35,10 +35,14 @@ def compact_event(event: dict) -> dict | None:
     kind = event.get("type")
     if kind == "tool_end":
         result = {k: event.get(k) for k in ("type", "name", "status")}
-        if event.get("name") == "search_dishes" and isinstance(event.get("data"), dict):
-            result["eta_unverified"] = event["data"].get("eta_unverified", False)
+        search_result = event.get("data")
+        if not isinstance(search_result, dict):
+            search_result = event.get("result")
+        if event.get("name") == "search_dishes" and isinstance(search_result, dict):
+            result["eta_unverified"] = search_result.get("eta_unverified", False)
             result["dish_ids"] = [
-                d["id"] for d in event["data"].get("dishes", []) if isinstance(d, dict) and "id" in d
+                d["id"] for d in search_result.get("dishes", [])
+                if isinstance(d, dict) and "id" in d
             ]
         if event.get("name") in {"add_to_cart", "set_quantity", "view_cart", "preview_order"}:
             data = event.get("data")
@@ -196,6 +200,40 @@ def run_case(client, intent: dict, catalog: Catalog, pricing: dict | None,
     return case
 
 
+def merge_case_results(base: dict, refreshed: dict) -> dict:
+    base_cases = base.get("cases", [])
+    refreshed_cases = refreshed.get("cases", [])
+    if not base.get("complete") or len(base_cases) != base.get("planned"):
+        raise ValueError("The merge target must be a complete evaluation run.")
+    if not refreshed.get("complete") or len(refreshed_cases) != refreshed.get("planned"):
+        raise ValueError("The targeted evaluation must be complete before merging.")
+
+    base_ids = [case["id"] for case in base_cases]
+    refreshed_ids = [case["id"] for case in refreshed_cases]
+    if len(set(base_ids)) != len(base_ids) or len(set(refreshed_ids)) != len(refreshed_ids):
+        raise ValueError("Evaluation runs must not contain duplicate intent IDs.")
+    if not set(refreshed_ids).issubset(base_ids):
+        raise ValueError("Every refreshed intent must already exist in the full run.")
+
+    replacements = {case["id"]: case for case in refreshed_cases}
+    merged_cases = [replacements.get(case["id"], case) for case in base_cases]
+    result = dict(base)
+    result["cases"] = merged_cases
+    result["summary"] = summarize(
+        merged_cases, {"currency": base.get("summary", {}).get("currency", "USD")}
+    )
+    result["last_refreshed_at"] = refreshed.get("created_at")
+    result["last_refreshed_intent_ids"] = refreshed_ids
+    return result
+
+
+def input_fingerprint(intents: list[dict], base_url: str, pricing: dict | None) -> str:
+    return hashlib.sha256(json.dumps(
+        {"intents": intents, "base_url": base_url.rstrip("/"), "pricing": pricing},
+        sort_keys=True, ensure_ascii=False,
+    ).encode("utf-8")).hexdigest()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base-url", default="http://127.0.0.1:8000")
@@ -209,6 +247,8 @@ def main():
                         help="Minimum pause after a Groq rate-limit error")
     parser.add_argument("--resume", action="store_true",
                         help="Continue the matching checkpoint, including recorded errors")
+    parser.add_argument("--merge-into", type=Path,
+                        help="After a targeted run completes, refresh those cases in a complete run directory")
     parser.add_argument("--pricing", type=Path, help="JSON file with provider token rates")
     parser.add_argument("--output", type=Path, default=ROOT / "evals" / "results")
     parser.add_argument("--update-readme", action="store_true")
@@ -233,12 +273,32 @@ def main():
         print("Selected intent IDs:", [i["id"] for i in selected])
         return 0
     pricing = json.loads(args.pricing.read_text(encoding="utf-8")) if args.pricing else None
+    if args.merge_into:
+        if not args.ids:
+            parser.error("--merge-into requires --ids.")
+        if args.output.resolve() == args.merge_into.resolve():
+            parser.error("Use a separate --output directory for the targeted run.")
+        base_path = args.merge_into / "latest.json"
+        if not base_path.is_file():
+            parser.error("The merge target must contain latest.json.")
+        base_result = json.loads(base_path.read_text(encoding="utf-8"))
+        base_cases = base_result.get("cases", [])
+        if not base_result.get("complete") or len(base_cases) != base_result.get("planned"):
+            parser.error("The merge target must be a complete evaluation run.")
+        base_ids = [case.get("id") for case in base_cases]
+        if len(set(base_ids)) != len(base_ids) or any(case_id is None for case_id in base_ids):
+            parser.error("The merge target contains invalid or duplicate intent IDs.")
+        if not {intent["id"] for intent in selected}.issubset(base_ids):
+            parser.error("Every selected intent must already exist in the merge target.")
+        base_intents = [by_id[case_id] for case_id in base_ids if case_id in by_id]
+        if len(base_intents) != len(base_ids):
+            parser.error("The merge target contains intent IDs absent from the current dataset.")
+        base_fingerprint = input_fingerprint(base_intents, args.base_url, pricing)
+        if base_result.get("fingerprint") != base_fingerprint:
+            parser.error("The merge target does not match these intents, API address or pricing.")
     catalog = Catalog(SEED)
     cases = []
-    fingerprint = hashlib.sha256(json.dumps(
-        {"intents": selected, "base_url": args.base_url.rstrip("/"), "pricing": pricing},
-        sort_keys=True, ensure_ascii=False,
-    ).encode("utf-8")).hexdigest()
+    fingerprint = input_fingerprint(selected, args.base_url, pricing)
     created_at = datetime.now(timezone.utc).isoformat()
     if args.resume:
         if not (args.output / "latest.json").exists():
@@ -257,8 +317,11 @@ def main():
             "planned": len(selected), "complete": len(cases) == len(selected),
             "summary": summarize(cases, pricing), "cases": cases,
         }
+        readme = (ROOT / "README.md"
+                  if args.update_readme and result["complete"] and not args.merge_into else None)
         write_report(result, args.output,
-                     ROOT / "README.md" if args.update_readme and result["complete"] else None)
+                     readme)
+        return result
 
     try:
         with httpx.Client(base_url=args.base_url.rstrip("/"), timeout=args.timeout) as client:
@@ -288,7 +351,18 @@ def main():
         print("Stopped. Completed cases are saved; use --resume to continue.", flush=True)
         return 130
     if len(cases) == len(selected):
-        save()
+        refreshed = save()
+        if args.merge_into:
+            base_result = json.loads(
+                (args.merge_into / "latest.json").read_text(encoding="utf-8")
+            )
+            try:
+                merged = merge_case_results(base_result, refreshed)
+            except ValueError as exc:
+                parser.error(str(exc))
+            readme = ROOT / "README.md" if args.update_readme else None
+            write_report(merged, args.merge_into, readme)
+            print(f"Refreshed intents { [case['id'] for case in cases] } in {args.merge_into}")
     print(f"Reports saved to {args.output}")
     return 0 if all(c["status"] == "pass" for c in cases) else 1
 

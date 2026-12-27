@@ -53,7 +53,9 @@ budget_rupees 500, presentation browse. "Kuch nonveg suggest karo under 500"
 is simple_search with presentation recommend. Set sort_by price only when
 the user asks for cheapest or lowest price, and rating for highest rated.
 Leave sort_by null when no sort is requested. A suggestion without a named
-dish or cuisine is still a broad search.
+dish or cuisine can be a broad search when it includes a useful food type or
+preference. Vague requests like "something nice" without any food type,
+cuisine, diet or other preference need clarification.
 Use hinglish for Roman Hindi and hindi for Devanagari Hindi. A request for
 lowest price or highest rating can still be simple_search with sort_by set.
 Set reply_language only when the user explicitly requests a response language.
@@ -64,6 +66,9 @@ Use order_history for questions about previous or past orders, including
 frequently ordered dishes, such as "main sabse zyada kya order karta hoon".
 These are read-only requests about this app. Never classify unrelated questions
 as order history or frequent orders.
+Use clarify for vague requests like "something nice" or "anything good" when
+no dish, food category, cuisine, diet, budget or other useful preference is
+provided. Ask one short question about what kind of food the user wants.
 """
 
 

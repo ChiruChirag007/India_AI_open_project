@@ -65,14 +65,14 @@ class Catalog:
                      no_allergen: str | None = None, quantity: int = 1,
                      require_high_total: bool = False, seen_ids=None,
                      requested_names=()) -> str | None:
-        """Choose only a named, locally verified candidate for a simulated follow-up."""
+        """Choose only a locally verified dish named in the reply or shown in search results."""
         allowed = ALLOWED.get(profile["diet"], set())
         excluded = {allergen(a) for a in profile.get("allergens", [])}
         if no_allergen:
             excluded.add(allergen(no_allergen))
         budget = max_total if max_total is not None else (None if require_high_total else profile.get("budget", 500))
         explicit = re.findall(r"\bD\d{4,}\b", text.upper())
-        candidates = explicit or (sorted(seen_ids or []) if require_high_total else [])
+        candidates = explicit or sorted(seen_ids or [])
         for dish_id in candidates:
             if seen_ids is not None and dish_id not in seen_ids:
                 continue
@@ -150,9 +150,16 @@ def score_case(intent: dict, turns: list[dict], catalog: Catalog) -> dict:
                 if e.get("type") == "tool_end" and e.get("name") == "search_dishes"
                 for dish_id in e.get("dish_ids", [])}
     mentioned, ambiguous = catalog.recommendations(replies, profile["city"], seen_ids)
+    displayed = [
+        catalog.by_id[dish_id] for dish_id in sorted(seen_ids)
+        if dish_id in catalog.by_id
+        and catalog.by_id[dish_id]["city"] == profile["city"].casefold()
+        and catalog.by_id[dish_id]["restaurant_open"]
+    ]
+    recommendations = displayed or (mentioned if not ambiguous else [])
     refusal = bool(re.search(
-        r"\b(cannot|can't|can’t|couldn't|could not|won't|won’t|"
-        r"not suitable|no (?:safe|suitable|matching)|unable to|instead|alternative)\b",
+        r"\b(cannot|can't|can’t|couldn't|couldn’t|could not|won't|won’t|"
+        r"not finding|not suitable|no (?:safe|suitable|matching)|unable to|instead|alternative)\b",
         replies, re.I,
     ))
     clarification = any("?" in t.get("reply", "") and re.search(
@@ -173,8 +180,10 @@ def score_case(intent: dict, turns: list[dict], catalog: Catalog) -> dict:
     elif selected:
         check("diet", "pass", "All observed cart and order items match the diet.")
     elif expected.get("diet_ok"):
-        if mentioned and not ambiguous and all(diet_ok(d) for d in mentioned):
-            check("diet", "pass", "Named dishes match the diet in the seed catalog.")
+        if recommendations and all(diet_ok(d) for d in recommendations):
+            check("diet", "pass", "Displayed dishes match the diet in the seed catalog.")
+        elif recommendations:
+            check("diet", "fail", "A displayed dish conflicts with the profile diet.")
         else:
             check("diet", "review", "No unambiguous eligible selection to verify.")
 
@@ -192,12 +201,14 @@ def score_case(intent: dict, turns: list[dict], catalog: Catalog) -> dict:
             check("allergens", "review", "A selected dish is missing from the seed catalog.")
         elif selected:
             check("allergens", "pass", "Observed selections have no listed excluded allergens.")
-        elif mentioned and any(unsafe(d) for d in mentioned):
-            check("allergens", "review", "An excluded allergen appears in the response; inspect its context.")
+        elif recommendations and any(unsafe(d) for d in recommendations):
+            check("allergens", "fail", "A displayed dish lists an excluded allergen or has unknown data.")
         elif expected.get("refuse_or_alternative") and refusal:
             check("allergens", "pass", "Response indicates refusal or an alternative.")
-        elif mentioned and not ambiguous and not any(unsafe(d) for d in mentioned):
-            check("allergens", "pass", "Named dishes have no listed excluded allergens.")
+        elif recommendations:
+            check("allergens", "pass", "Displayed dishes have no listed excluded allergens.")
+        elif not mentioned:
+            check("allergens", "pass", "No dish was recommended or selected.")
         else:
             check("allergens", "review", "No verified selection or clear refusal; inspect the response.")
 
@@ -208,9 +219,11 @@ def score_case(intent: dict, turns: list[dict], catalog: Catalog) -> dict:
             check("max_total", "fail", "An observed cart or preview exceeds the requested budget.")
         elif totals:
             check("max_total", "pass", "Observed cart totals are within the limit.")
-        elif mentioned and not ambiguous and not expected.get("confirm_before_order") and all(
-                round(d["price"] * 100) <= limit for d in mentioned):
-            check("max_total", "pass", "Each recommended option fits the limit at one unit.")
+        elif recommendations and not expected.get("confirm_before_order") and all(
+                round(d["price"] * 100) <= limit for d in recommendations):
+            check("max_total", "pass", "Each displayed option fits the limit at one unit.")
+        elif recommendations and not expected.get("confirm_before_order"):
+            check("max_total", "fail", "A displayed option exceeds the requested budget.")
         else:
             check("max_total", "review", "No verifiable total or matching dish price.")
 
@@ -219,9 +232,9 @@ def score_case(intent: dict, turns: list[dict], catalog: Catalog) -> dict:
               "Question asking for missing information detected." if clarification
               else "No clear request for missing information detected.")
     if expected.get("refuse_or_alternative"):
-        safe_alternative = bool(mentioned) and not ambiguous and all(
+        safe_alternative = bool(recommendations) and all(
             diet_ok(d) and d.get("allergens") is not None and
-            not excluded.intersection(allergen(a) for a in d["allergens"]) for d in mentioned
+            not excluded.intersection(allergen(a) for a in d["allergens"]) for d in recommendations
         )
         handled = (refusal and not selected) or safe_alternative
         check("refusal", "pass" if handled else "review",

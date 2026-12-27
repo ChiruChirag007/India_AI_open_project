@@ -19,6 +19,15 @@ def render_summary(result: dict) -> str:
         "## Evaluation results",
         "",
         f'Run at {result["created_at"]}',
+    ]
+    if result.get("last_refreshed_at"):
+        ids = ", ".join(str(intent_id) for intent_id in result["last_refreshed_intent_ids"])
+        lines.append(f"Refreshed intents {ids} at {result['last_refreshed_at']}.")
+    if result.get("cost_recalculated_at"):
+        lines.append(
+            f"Cost recalculated offline at {result['cost_recalculated_at']} from saved usage."
+        )
+    lines.extend([
         "",
         f'Progress: {s["attempted"]} / {result.get("planned", s["attempted"])} intents recorded.',
         "",
@@ -47,7 +56,7 @@ def render_summary(result: dict) -> str:
         "",
         "| Intent | Status | Chat latency | Tool calls | Model calls |",
         "|---|---|---:|---:|---:|",
-    ]
+    ])
     for case in result["cases"]:
         calls = sum(e.get("model_calls", 0) + sum(a.get("model_calls", 0) for a in e.get("auxiliary", [])) for turn in case.get("turns", [])
                     for e in turn.get("events", []) if e.get("type") == "usage")

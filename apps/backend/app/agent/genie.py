@@ -187,18 +187,21 @@ def make_tools(user_id: str, session: ChatSession, request_text: str = ""):
     def get_menu(restaurant_id: str) -> dict:
         """Get a restaurant's menu by its ID."""
         with catalog_lock:
-            if restaurant_id not in menus:
-                if catalog_data is not None and any(
-                    r.id == restaurant_id for r in catalog_data[0]
-                ):
-                    menus[restaurant_id] = {
-                        "restaurant_id": restaurant_id,
-                        "dishes": [asdict(d) for d in catalog_data[1]
-                                   if d.restaurant_id == restaurant_id],
-                    }
-                else:
-                    menus[restaurant_id] = get_restaurant_menu(restaurant_id)
-            return menus[restaurant_id]
+            try:
+                if restaurant_id not in menus:
+                    if catalog_data is not None and any(
+                        r.id == restaurant_id for r in catalog_data[0]
+                    ):
+                        menus[restaurant_id] = {
+                            "restaurant_id": restaurant_id,
+                            "dishes": [asdict(d) for d in catalog_data[1]
+                                       if d.restaurant_id == restaurant_id],
+                        }
+                    else:
+                        menus[restaurant_id] = get_restaurant_menu(restaurant_id)
+                return menus[restaurant_id]
+            except CommerceError as exc:
+                return {"error": str(exc)}
 
     @tool
     def add_to_cart(dish_id: str, quantity: int = 1) -> dict:
@@ -275,6 +278,19 @@ def structured_result(content):
             except (ValueError, SyntaxError):
                 return None
     return None
+
+
+def allergen_blocked_search_reply(result, hinglish: bool = False) -> str | None:
+    if not isinstance(result, dict) or result.get("dishes"):
+        return None
+    blocked = result.get("blocked_reasons")
+    if not isinstance(blocked, dict) or not blocked.get("Dish contains an excluded allergen"):
+        return None
+    if hinglish:
+        return ("Jo matching dishes mile, woh aapki saved allergen restrictions se conflict karte hain, "
+                "isliye main unhe add nahi karunga. Kya main un restrictions ko avoid karne wale options dhoondhun?")
+    return ("The matching dishes conflict with your saved allergen restrictions, so I won't add them. "
+            "Would you like me to look for options that avoid those allergens?")
 
 
 def usage_event(model: str, calls: int, usage: list[dict]) -> dict:
@@ -417,6 +433,14 @@ def preview_reply(hinglish: bool) -> str:
 def normalized_dish_name(value: str) -> str:
     value = unicodedata.normalize("NFKC", value).casefold()
     return " ".join(re.findall(r"[^\W_]+", value, flags=re.UNICODE))
+
+
+def vague_recommendation_request(text: str) -> bool:
+    return bool(re.fullmatch(
+        r"(?:(?:i want|show me|recommend|suggest|give me) )?"
+        r"(?:something|anything) (?:nice|good|tasty|delicious)",
+        normalized_dish_name(text),
+    ))
 
 
 def named_add_request(text: str):
@@ -827,8 +851,8 @@ async def _run_genie(user_id: str, session_id: str, message: str, ui_action: boo
         if not is_control_message(text):
             try:
                 parsed = await asyncio.to_thread(interpretation.interpret, text)
-            except Exception as exc:
-                logger.warning("Language interpretation failed: %s", type(exc).__name__)
+            except Exception:
+                logger.exception("Language interpretation failed")
                 yield {"type": "error", "message": "Gemini language interpretation is unavailable. Check its configuration or quota."}
                 return
             if parsed.language != "english" and parsed.english_text and not ui_action:
@@ -903,6 +927,17 @@ async def _run_genie(user_id: str, session_id: str, message: str, ui_action: boo
         elif delivery_minutes(text):
             session.eta_confirmation_required = True
             session.eta_accepted = False
+        if (parsed and parsed.intent == "simple_search" and vague_recommendation_request(text)
+                and not (parsed.diet or parsed.excluded_allergens or parsed.budget_rupees is not None
+                         or parsed.min_spice is not None)):
+            reply = ("Kis type ka khana ya cuisine chahiye?" if session.hinglish
+                     else "What kind of food or cuisine are you in the mood for?")
+            if not ui_action:
+                session.messages.extend([HumanMessage(content=text), AIMessage(content=reply)])
+            yield {"type": "delta", "text": reply}
+            yield usage_event(settings.groq_model, 0, [])
+            yield {"type": "done"}
+            return
         simple_search = ((parsed.diet, parsed.budget_rupees) if parsed and (
                              parsed.intent == "simple_search" or translated_broad_search(parsed))
                          else simple_food_search(text) if parsed is None else None)
@@ -1185,6 +1220,19 @@ async def _run_genie(user_id: str, session_id: str, message: str, ui_action: boo
                                 yield {"type": "tool_end", "name": name,
                                        "result": msg.content, "data": data,
                                        "status": getattr(msg, "status", "success")}
+                                if name == "search_dishes":
+                                    reply = allergen_blocked_search_reply(data, session.hinglish)
+                                    if reply:
+                                        session.messages.extend([
+                                            HumanMessage(content=user_content),
+                                            AIMessage(content=reply),
+                                        ])
+                                        cart = await asyncio.to_thread(service.get_cart, user_id)
+                                        yield {"type": "cart", "data": cart}
+                                        yield {"type": "delta", "text": reply}
+                                        yield usage_event(settings.groq_model, model_calls, usage)
+                                        yield {"type": "done"}
+                                        return
                                 if name == "search_dishes" and isinstance(data, dict) and data.get("dishes"):
                                     # Complex or translated searches also get actionable cards.
                                     # Their tool-specific filters cannot use the broad-search pager.
