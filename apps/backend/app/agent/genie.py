@@ -10,6 +10,7 @@ from time import monotonic
 from difflib import SequenceMatcher
 from dataclasses import asdict, dataclass, field
 from threading import RLock
+from typing import Literal
 from uuid import UUID
 from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage, ToolMessage
 from langchain_core.tools import tool
@@ -26,7 +27,8 @@ from app.agent.order_insights import (
 from app.agent.smart_reorder import reorder_request, reorder_reply
 from app.commerce import service
 from app.commerce.catalog import (
-    find_eligible_dishes, get_restaurant_menu, load_city_catalog, search_for_profile, search_terms,
+    find_eligible_dishes, get_restaurant_menu, load_city_catalog, search_for_profile,
+    search_restaurants_serving_nonveg, search_terms,
 )
 from app.commerce.domain import CommerceError, DifferentRestaurantError, normalize_diet_label
 from app.config import settings
@@ -181,9 +183,19 @@ def make_tools(user_id: str, session: ChatSession, request_text: str = ""):
 
     @tool
     def search_restaurants(cuisine: str | None = None, max_price: int | None = None,
-                           min_rating: float = 0) -> dict:
-        """Find open restaurants matching the user's diet. max_price is rupees per dish."""
+                           min_rating: float = 0,
+                           serves_dish_type: Literal["nonveg"] | None = None) -> dict:
+        """Find open restaurants. max_price is rupees per dish.
+        Set serves_dish_type='nonveg' only to list restaurants with non-veg menu
+        items; this does not change dietary restrictions for adding or ordering.
+        """
         current_profile, snapshot = get_catalog()
+        if serves_dish_type == "nonveg":
+            return search_restaurants_serving_nonveg(
+                current_profile, extra_allergens=session.extra_allergens,
+                cuisine=cuisine, max_price=max_price, min_rating=min_rating,
+                catalog_data=snapshot,
+            )
         return search_for_profile(current_profile, cuisine=cuisine,
                                   max_price=max_price, min_rating=min_rating, catalog_data=snapshot)
 
@@ -342,6 +354,15 @@ def simple_food_search(text: str):
     label, budget = match.groups()
     diet = normalize_diet_label(label)
     return diet, int(budget) if budget else None
+
+
+def nonveg_restaurant_listing_request(text: str) -> bool:
+    return bool(
+        re.search(r"\brestaurants?\b", text, re.I)
+        and re.search(r"\bnon[ -]?veg(?:etarian)?\b", text, re.I)
+        and re.search(r"\b(?:serves?|serving|offers?|provides?|delivers?|has|have)\b", text, re.I)
+        and not re.search(r"\b(?:order|add|cart|checkout|place)\b", text, re.I)
+    )
 
 
 def translated_broad_search(parsed):
@@ -623,6 +644,53 @@ async def _run_genie(user_id: str, session_id: str, message: str, ui_action: boo
             session.hinglish = reply_language == "hinglish"
         if not text:
             yield {"type": "error", "message": "Please enter a message."}
+            return
+
+        if nonveg_restaurant_listing_request(text):
+            session.pending_preview = None
+            session.pending_reorder = None
+            session.awaiting_preview = False
+            session.awaiting_high_confirmation = False
+            session.last_search = None
+            if not reply_language:
+                session.hinglish = False
+            try:
+                profile = await asyncio.to_thread(service.get_profile, user_id)
+                catalog_data = await asyncio.to_thread(load_city_catalog, profile.city)
+                result = await asyncio.to_thread(
+                    search_restaurants_serving_nonveg, profile,
+                    extra_allergens=session.extra_allergens, catalog_data=catalog_data,
+                )
+                restaurants = sorted(result["restaurants"], key=lambda item: item["name"].casefold())
+                yield {"type": "tool_start", "name": "search_restaurants",
+                       "arguments": {"serves_dish_type": "nonveg"}}
+                yield {"type": "tool_end", "name": "search_restaurants", "status": "success",
+                       "result": result}
+                if restaurants:
+                    lines = [
+                        f"- {item['name']} (non-veg dishes from ₹{item['min_price_paise'] / 100:g})"
+                        for item in restaurants
+                    ]
+                    reply = (
+                        f"Open restaurants in {profile.city} with available non-veg dishes "
+                        f"({len(restaurants)}):\n" + "\n".join(lines)
+                    )
+                else:
+                    reply = (
+                        f"No open restaurant in {profile.city} has an available non-veg dish "
+                        "that matches your saved allergen restrictions."
+                    )
+                if profile.diet != "nonveg":
+                    reply += "\nYour saved diet still applies when adding or ordering dishes."
+                session.messages.extend([HumanMessage(content=text), AIMessage(content=reply)])
+                yield {"type": "delta", "text": reply}
+                yield usage_event(settings.groq_model, 0, [])
+                yield {"type": "done"}
+            except CommerceError as exc:
+                yield {"type": "error", "message": str(exc)}
+            except Exception:
+                logger.exception("Restaurant search failed for session %s", session_id)
+                yield {"type": "error", "message": "Could not search restaurants right now."}
             return
 
         frequent_index = frequent_dish_add_index(text)

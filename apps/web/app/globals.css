@@ -149,6 +149,16 @@ h1, h2, p { margin: 0; }
 .preview-box p { display: flex; align-items: center; gap: 5px; font-size: 11px; color: var(--muted); margin: 7px 0 12px; }
 .formatted-message > div:empty { min-height: .6em; }
 .message-bullet { display: flex; gap: 8px; }
+.menu-table-scroll { max-width: 100%; margin: 10px 0 13px; overflow-x: auto; border: 1px solid #dfe6dc;
+  border-radius: 12px; background: #fffefa; }
+.menu-table { width: 100%; min-width: 510px; border-collapse: separate; border-spacing: 0;
+  color: #30483a; font-size: 12px; line-height: 1.4; white-space: normal; }
+.menu-table th { padding: 10px 11px; background: #315946; color: #fffdf2; text-align: left;
+  font-size: 11px; font-weight: 700; white-space: nowrap; }
+.menu-table td { padding: 9px 11px; border-top: 1px solid #e7ebe2; }
+.menu-table tbody tr:nth-child(even) { background: #f5f7ef; }
+.menu-table th:first-child, .menu-table td:first-child,
+.menu-table th:last-child, .menu-table td:last-child { white-space: nowrap; }
 .dish-options { display: grid; gap: 8px; margin-top: 10px; }
 .dish-option { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; border: 1px solid #dce5d6; border-radius: 13px; padding: 14px; background: #fffefa; }
 .dish-option-main { min-width: 0; flex: 1; }

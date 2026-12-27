@@ -38,16 +38,53 @@ const cities = ["Bengaluru", "Mumbai", "Delhi", "Hyderabad", "Chennai", "Pune"];
 const diets: UserProfile["diet"][] = ["veg", "jain", "eggetarian", "nonveg"];
 
 function FormattedMessage({ text }: { text: string }) {
-  return <div className="formatted-message">{text.split("\n").map((line, index) => {
+  const lines = text.split("\n");
+  const blocks = [];
+  const cells = (line: string) => {
+    const trimmed = line.trim().replace(/^\|/, "").replace(/\|$/, "");
+    return trimmed.includes("|") ? trimmed.split("|").map(cell => cell.trim()) : null;
+  };
+  const inline = (value: string, keyPrefix: string) => value.split(/(\*\*[^*]+\*\*)/g).map((part, index) =>
+    part.startsWith("**") && part.endsWith("**")
+      ? <strong key={`${keyPrefix}-${index}`}>{part.slice(2, -2)}</strong> : part);
+
+  for (let index = 0; index < lines.length;) {
+    const headers = cells(lines[index]);
+    const separator = index + 1 < lines.length ? cells(lines[index + 1]) : null;
+    if (headers && separator && headers.length > 1 && separator.length === headers.length &&
+        separator.every(cell => /^:?-{3,}:?$/.test(cell))) {
+      const rows: string[][] = [];
+      let end = index + 2;
+      while (end < lines.length) {
+        const row = cells(lines[end]);
+        if (!row || !lines[end].trim()) break;
+        rows.push(row);
+        end += 1;
+      }
+      blocks.push(<div className="menu-table-scroll" key={`table-${index}`}>
+        <table className="menu-table">
+          <thead><tr>{headers.map((header, cellIndex) =>
+            <th key={`header-${cellIndex}`}>{inline(header, `header-${cellIndex}`)}</th>)}</tr></thead>
+          <tbody>{rows.map((row, rowIndex) => <tr key={`row-${rowIndex}`}>
+            {headers.map((_, cellIndex) =>
+              <td key={`cell-${cellIndex}`}>{inline(row[cellIndex] || "", `row-${rowIndex}-${cellIndex}`)}</td>)}
+          </tr>)}</tbody>
+        </table>
+      </div>);
+      index = end;
+      continue;
+    }
+
+    const line = lines[index];
     const bullet = /^\s*[-*•]\s+/.test(line);
     const content = bullet ? line.replace(/^\s*[-*•]\s+/, "") : line;
-    return <div className={bullet ? "message-bullet" : undefined} key={index}>
+    blocks.push(<div className={bullet ? "message-bullet" : undefined} key={`line-${index}`}>
       {bullet && <span aria-hidden="true">•</span>}
-      <span>{content.split(/(\*\*[^*]+\*\*)/g).map((part, i) =>
-        part.startsWith("**") && part.endsWith("**")
-          ? <strong key={i}>{part.slice(2, -2)}</strong> : part)}</span>
-    </div>;
-  })}</div>;
+      <span>{inline(content, `line-${index}`)}</span>
+    </div>);
+    index += 1;
+  }
+  return <div className="formatted-message">{blocks}</div>;
 }
 
 export default function GenieWorkspace() {

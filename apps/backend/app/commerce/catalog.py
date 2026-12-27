@@ -107,6 +107,28 @@ def search_for_profile(
     return {"restaurants": [r for r in results if r["is_open"]]}
 
 
+def search_restaurants_serving_nonveg(
+    profile: Profile, *, extra_allergens=(), cuisine: str | None = None,
+    max_price: int | None = None, min_rating: float = 0, catalog_data=None,
+) -> dict:
+    """List venues with safe, available non-veg dishes without changing order rules."""
+    if max_price is not None and max_price <= 0:
+        raise CommerceError("Maximum price must be positive.")
+    restaurants, dishes = catalog_data if catalog_data is not None else load_city_catalog(profile.city)
+    discovery_profile = replace(
+        profile,
+        diet="nonveg",
+        allergens=tuple({*profile.allergens, *extra_allergens}),
+    )
+    nonveg_dishes = [dish for dish in dishes if dish.veg_type == "nonveg"]
+    results = search_restaurants(
+        restaurants, nonveg_dishes, discovery_profile, cuisine=cuisine,
+        max_price_paise=max_price * 100 if max_price is not None else None,
+        min_rating=min_rating,
+    )
+    return {"restaurants": [restaurant for restaurant in results if restaurant["is_open"]]}
+
+
 def search_terms(query, cuisine, excluded_allergens):
     """Separate known dietary labels from literal dish-name searches."""
     query = (query or "").strip().casefold()

@@ -16,6 +16,7 @@ streaming Genie web chat.
 
 | Path | Purpose |
 |---|---|
+| `ARCHITECTURE.md` | System components, data flows and security boundaries |
 | `apps/backend/` | API, commerce rules, MCP, agent and simulator |
 | `apps/web/` | Chat, tool trace and cart UI |
 | `data/seed/` | 120 restaurants, 3,000 dishes and 40 intents |
@@ -209,6 +210,7 @@ records.
 
 These tracked notes provide additional test and feature details:
 
+- [Architecture overview](ARCHITECTURE.md)
 - [End-to-end test flow](docs/final-feature-test-flow.md)
 - [Hinglish and voice input](docs/hinglish-recommendations.md)
 - [Latency measurement notes](docs/latency.md)
